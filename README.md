@@ -30,11 +30,19 @@ npm run serve            # http://localhost:8787; the console says which live fe
   `SERPAPI_MONTHLY_LIMIT` (set it to your plan's quota) so the free tier is never exceeded.
 - `TRAVELPAYOUTS_TOKEN` (optional, off unless set): fills cards with **Recent real fare** from the Travelpayouts
   Data API cache.
-- `ANTHROPIC_API_KEY`: open-ended asks ("christmas markets", "national forests", "quiet fishing towns") are sent
-  to Claude, which proposes 6 to 8 matching places. The app grounds them to airports it knows and prices them
-  itself, so Claude can't invent airports or fares. Model is set with `DISCOVER_MODEL` (default `claude-opus-5-5`;
-  `claude-haiku-5-5` is the cheapest). In the claude.ai preview the same lookup runs through the page's built-in
-  Claude access with no key. Without either, search falls back to the built-in keyword gazetteer.
+- **Local AI search (no key, nothing leaves your machine).** Open-ended asks ("christmas markets",
+  "national forests", "quiet fishing towns") go to a small model running on your own computer through
+  [Ollama](https://ollama.com), which proposes 6 to 8 matching places. The app grounds every place to
+  airports it knows and prices them itself, so the model can't invent airports or fares. Setup:
+  1. Install Ollama from https://ollama.com and start it (the desktop app starts it for you; otherwise `ollama serve`).
+  2. Pull a model: `ollama pull qwen2.5:7b` (about 4.7 GB, wants 8 GB+ RAM). On a weaker machine use
+     `ollama pull llama3.2:3b` (about 2 GB) and set `OLLAMA_MODEL=llama3.2:3b` in `.env`. Bigger models
+     (e.g. `qwen2.5:14b`) know more places if you have 16 GB+ RAM or a GPU.
+  3. `npm run serve`. The header shows **Local AI search on** when Ollama is reachable and the model is pulled;
+     `http://localhost:8787/api/health` says why if not. The first question after starting is slow while the model loads.
+  Without Ollama, search falls back to the built-in keyword gazetteer. Settings: `OLLAMA_MODEL`, `OLLAMA_URL`,
+  `DISCOVER_PROVIDER` (only `ollama` for now). The model call lives behind a small provider object in
+  `server/index.mjs`, so an online model can be added later without touching the app.
 - Savings are only shown when an itinerary and the standard-fare benchmark come from the same price source.
 - Affiliate hook: set `VITE_AFFILIATE_LINK_TEMPLATE` at build time (a partner-link template containing `{url}`)
   to wrap every booking button, e.g. for Travelpayouts later. Unset, buttons go straight to Google Flights / Kayak.
@@ -50,7 +58,7 @@ npm run serve            # http://localhost:8787; the console says which live fe
 | Strategy candidate generation (cached per route+dates) | `src/engine/strategies.ts` |
 | Tier / luggage / party / exclusion filtering and ranking (pure, instant, reversible) | `src/engine/rank.ts` |
 | Pre-filled booking links (Google Flights, Kayak incl. multi-city, Google Maps transit/driving) | `src/engine/links.ts` |
-| Live verify, recent fares, Claude discovery, quota/cache | `src/engine/live.ts`, `server/index.mjs` |
+| Live verify, recent fares, AI discovery, quota/cache | `src/engine/live.ts`, `server/index.mjs` |
 
 Key rules enforced in `rank.ts`: Tier 1 shows only true nonstops when one exists, otherwise the shortest protected
 connection labelled as a connection; layover caps 3h / 5h / 8h / 12h by tier, with official stopover nights exempt

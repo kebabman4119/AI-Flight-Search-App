@@ -9,7 +9,7 @@ it('forests', () => {
 });
 
 import { groundDiscovery } from './live';
-it('grounds Claude places to known airports and drops unknown ones', () => {
+it('grounds AI places to known airports and drops unknown ones', () => {
   const d = groundDiscovery({ is_travel_request: true, label: 'Christmas markets', places: [
     { name: 'Strasbourg', country_code: 'FR', lat: 48.58, lon: 7.75, airports: ['SXB', 'BSL'], why: 'oldest market' },
     { name: 'Vienna', country_code: 'AT', lat: 48.21, lon: 16.37, airports: ['VIE'], why: 'grand markets' },

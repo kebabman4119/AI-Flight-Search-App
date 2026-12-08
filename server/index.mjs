@@ -3,10 +3,10 @@
 //   SERPAPI_KEY           -> "Live verified" prices on demand (SerpApi Google Flights, free tier). Primary live source.
 //   TRAVELPAYOUTS_TOKEN   -> optional, off unless set: "Recent real fare" from the Travelpayouts Data API (cached fares)
 //   SERPAPI_MONTHLY_LIMIT -> hard cap on verify calls per month (default 250, the free plan; set to your plan's quota)
-//   ANTHROPIC_API_KEY     -> Claude-powered destination discovery for open-ended searches
-//   DISCOVER_MODEL        -> defaults to claude-opus-5-5 (set claude-haiku-5-5 for the cheapest option)
+//   OLLAMA_MODEL          -> local-AI destination discovery for open-ended searches (default qwen2.5:7b)
+//   OLLAMA_URL            -> where Ollama listens (default http://127.0.0.1:11434)
+//   DISCOVER_PROVIDER     -> 'ollama' (default, MVP: runs on this machine, no key). Add providers in `providers` below.
 // The app never sells tickets: every result links out to real searches (Google Flights, Kayak).
-import Anthropic from '@anthropic-ai/sdk';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
@@ -17,8 +17,9 @@ const DIST = fileURLToPath(new URL('../dist/', import.meta.url));
 const TP = process.env.TRAVELPAYOUTS_TOKEN;
 const SERP = process.env.SERPAPI_KEY;
 const SERP_LIMIT = Number(process.env.SERPAPI_MONTHLY_LIMIT ?? 250);
-const HAS_CLAUDE = !!(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ENABLE_CLAUDE);
-const MODEL = process.env.DISCOVER_MODEL ?? 'claude-opus-5-5';
+const PROVIDER = process.env.DISCOVER_PROVIDER ?? 'ollama';
+const OLLAMA_URL = (process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434').replace(/\/$/, '');
+const MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:7b';
 
 // Cache + dedupe: one upstream call per identical query per TTL.
 const cache = new Map();
@@ -79,10 +80,11 @@ async function serpFare({ from, to, depart, ret, cabin = 'economy', pax = 1, car
   return { farePP: best.price / pax, carrier: best.flights[0].flight_number?.split(' ')[0], flightNo: best.flights[0].flight_number, source: 'live' };
 }
 
-// Claude discovery: open-ended asks -> candidate places (the app grounds them to known airports and prices them).
-const anthropic = HAS_CLAUDE ? new Anthropic() : null;
+// Discovery: open-ended asks -> candidate places. The app grounds every place to its own airport list and
+// prices it itself, so the model can never invent airports or fares. The model sits behind a tiny interface
+// ({ name, ready(), discover(text, home) }) so an online provider can be added later without touching the app.
 const DISCOVER_SCHEMA = {
-  type: 'object', additionalProperties: false,
+  type: 'object',
   required: ['is_travel_request', 'label', 'places'],
   properties: {
     is_travel_request: { type: 'boolean' },
@@ -90,25 +92,49 @@ const DISCOVER_SCHEMA = {
     places: {
       type: 'array',
       items: {
-        type: 'object', additionalProperties: false, required: ['name', 'country_code', 'lat', 'lon', 'airports', 'why'],
+        type: 'object', required: ['name', 'country_code', 'lat', 'lon', 'airports', 'why'],
         properties: { name: { type: 'string' }, country_code: { type: 'string' }, lat: { type: 'number' }, lon: { type: 'number' }, airports: { type: 'array', items: { type: 'string' } }, why: { type: 'string' } },
       },
     },
   },
 };
-async function claudeDiscover(text, home) {
-  const msg = await anthropic.beta.messages.create({
-    model: MODEL,
-    max_tokens: 4000,
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
-    output_config: { effort: 'low', format: { type: 'json_schema', schema: DISCOVER_SCHEMA } },
-    system: 'You help a flight-search app turn a traveller\'s request into 6 to 8 matching destinations, each with the 1-3 nearest commercial airports (IATA, nearest first). Respect any region, country or season named. Vary price and distance and avoid places near the home airport unless asked. If the text is not a travel request or names no place, interest or theme, set is_travel_request false and return no places. Keep each "why" under 8 words.',
-    messages: [{ role: 'user', content: `Request: ${text}\nHome airport: ${home}` }],
-  });
-  if (msg.stop_reason === 'refusal') return null;
-  const block = msg.content.find((b) => b.type === 'text');
-  return block ? JSON.parse(block.text) : null;
+const DISCOVER_SYSTEM = 'You help a flight-search app turn a traveller\'s request into 6 to 8 matching destinations, each with latitude, longitude, ISO country code and the 1-3 nearest commercial airports (IATA codes, nearest first). Respect any region, country or season named. Vary price and distance and avoid places near the home airport unless asked. If the text is not a travel request or names no place, interest or theme, set is_travel_request false and return no places. Keep each "why" under 8 words. Answer with JSON only.';
+
+const providers = {
+  // Local model through Ollama (https://ollama.com). Nothing leaves this machine.
+  ollama: {
+    name: `ollama:${MODEL}`,
+    async ready() {
+      try {
+        const r = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(1500) });
+        if (!r.ok) return { ok: false, why: 'ollama not responding' };
+        const have = ((await r.json()).models ?? []).map((m) => m.name);
+        const ok = have.some((n) => n === MODEL || n === `${MODEL}:latest` || n.split(':')[0] === MODEL);
+        return ok ? { ok: true } : { ok: false, why: `model ${MODEL} not pulled (run: ollama pull ${MODEL})` };
+      } catch { return { ok: false, why: 'ollama not running' }; }
+    },
+    async discover(text, home) {
+      const r = await fetch(`${OLLAMA_URL}/api/chat`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(120000),
+        body: JSON.stringify({
+          model: MODEL, stream: false, format: DISCOVER_SCHEMA, options: { temperature: 0.3 },
+          messages: [{ role: 'system', content: DISCOVER_SYSTEM }, { role: 'user', content: `Request: ${text}\nHome airport: ${home}` }],
+        }),
+      });
+      if (!r.ok) throw new Error(`ollama ${r.status}`);
+      const content = (await r.json()).message?.content;
+      return content ? JSON.parse(content) : null;
+    },
+  },
+};
+const provider = providers[PROVIDER];
+if (!provider) console.warn(`Unknown DISCOVER_PROVIDER "${PROVIDER}"; discovery off`);
+// Re-check at most every 10 s so /api/health stays cheap while Ollama is started or stopped.
+let readyAt = 0, readyVal = { ok: false, why: 'no provider' };
+async function discoverReady() {
+  if (!provider) return readyVal;
+  if (Date.now() - readyAt > 10000) { readyVal = await provider.ready(); readyAt = Date.now(); }
+  return readyVal;
 }
 
 const send = (res, code, body, type = 'application/json') => {
@@ -121,7 +147,7 @@ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 
 createServer(async (req, res) => {
   try {
-    if (req.url === '/api/health') return send(res, 200, { recent: !!TP, verify: !!SERP, verifyUsed: serpUsed, verifyLimit: SERP ? SERP_LIMIT : 0, discover: HAS_CLAUDE });
+    if (req.url === '/api/health') { const d = await discoverReady(); return send(res, 200, { recent: !!TP, verify: !!SERP, verifyUsed: serpUsed, verifyLimit: SERP ? SERP_LIMIT : 0, discover: d.ok, discoverModel: d.ok ? provider.name : null, discoverWhy: d.ok ? null : d.why }); }
     if (req.url === '/api/fares' && req.method === 'POST') {
       if (!TP) return send(res, 404, { error: 'recent fares not configured' });
       const q = await readBody(req);
@@ -138,10 +164,10 @@ createServer(async (req, res) => {
       return v ? send(res, 200, v) : send(res, 404, { error: 'no matching live fare' });
     }
     if (req.url === '/api/discover' && req.method === 'POST') {
-      if (!anthropic) return send(res, 404, { error: 'discovery not configured' });
+      if (!(await discoverReady()).ok) return send(res, 404, { error: 'discovery not available' });
       const { text, home } = await readBody(req);
       if (typeof text !== 'string' || text.length > 300 || !/^[A-Z]{3}$/.test(home ?? '')) return send(res, 400, { error: 'bad request' });
-      const v = await cached('d:' + home + text.trim().toLowerCase(), 7 * 24 * 3600e3, () => claudeDiscover(text, home));
+      const v = await cached('d:' + provider.name + home + text.trim().toLowerCase(), 7 * 24 * 3600e3, () => provider.discover(text, home));
       return v ? send(res, 200, v) : send(res, 422, { error: 'could not interpret' });
     }
     const rel = decodeURIComponent((req.url ?? '/').split('?')[0]);
@@ -153,4 +179,4 @@ createServer(async (req, res) => {
     console.error(e);
     return send(res, 502, { error: 'upstream error' });
   }
-}).listen(PORT, () => console.log(`Flight Arbitrage on http://localhost:${PORT}  recent fares: ${TP ? 'on' : 'off'}  live verify: ${SERP ? `on (${SERP_LIMIT}/month)` : 'off'}  Claude discovery: ${HAS_CLAUDE ? MODEL : 'off'}`));
+}).listen(PORT, () => console.log(`Flight Arbitrage on http://localhost:${PORT}  recent fares: ${TP ? 'on' : 'off'}  live verify: ${SERP ? `on (${SERP_LIMIT}/month)` : 'off'}  local AI discovery: ${provider ? provider.name : 'off'} (checked on first use)`));

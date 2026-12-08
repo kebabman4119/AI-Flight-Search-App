@@ -1,15 +1,15 @@
 // Live-data hooks. Off by default; the app runs fully in Estimated mode without keys.
 //  - Recent fares: Travelpayouts Data API (free, cached real fares) via the companion server.
 //  - Live verify:  SerpApi Google Flights (free tier, small monthly quota) on demand, per card.
-//  - Discovery:    Claude turns open-ended asks into candidate places (in the claude.ai preview via the
-//                  page's `sample` capability, or via the companion server). Falls back to keywords.
+//  - Discovery:    a local AI model (Ollama, via the companion server) turns open-ended asks into candidate
+//                  places. Falls back to the keyword gazetteer. The model never supplies airports or prices.
 // Every query is deduplicated and cached (memory + localStorage) so moving controls never burns calls.
 import { AIRPORT, AIRPORTS, COUNTRY } from '../data/airports';
 import { km } from './geo';
 import type { Destination, Itinerary, PriceSource, ThemeOption, Ticket } from './types';
 
 export interface LiveStatus {
-  server: boolean; recent: boolean; verify: boolean; discover: 'preview' | 'server' | null;
+  server: boolean; recent: boolean; verify: boolean; discover: 'server' | null; discoverModel?: string;
   verifyUsed: number; verifyLimit: number;
 }
 const TTL = 6 * 3600e3;
@@ -35,22 +35,8 @@ async function cachedCall<T>(key: string, fn: () => Promise<T>, ttl = TTL): Prom
   return p;
 }
 
-// ---------- Claude `sample` capability (claude.ai preview) ----------
-type SampleFn = { json: (input: string, opts?: Record<string, unknown>) => Promise<unknown> };
-let samplePromise: Promise<SampleFn | null> | null = null;
-export function initSample() {
-  const c = (window as unknown as { claude?: { use?: (n: string) => Promise<unknown> } }).claude;
-  if (c?.use) samplePromise = (c.use('sample') as Promise<SampleFn | null>).catch(() => null);
-}
-async function getSample(waitMs = 3000): Promise<SampleFn | null> {
-  if (!samplePromise) return null;
-  return Promise.race([samplePromise, new Promise<null>((r) => setTimeout(() => r(null), waitMs))]);
-}
-
 export async function detectLive(): Promise<LiveStatus> {
   const base: LiveStatus = { server: false, recent: false, verify: false, discover: null, verifyUsed: 0, verifyLimit: 0 };
-  const sample = await getSample(4000);
-  if (sample) base.discover = 'preview';
   try {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), 1500);
@@ -58,7 +44,7 @@ export async function detectLive(): Promise<LiveStatus> {
     clearTimeout(t);
     if (!r.ok) return base;
     const j = await r.json();
-    return { ...base, server: true, recent: !!j.recent, verify: !!j.verify, discover: base.discover ?? (j.discover ? 'server' : null), verifyUsed: j.verifyUsed ?? 0, verifyLimit: j.verifyLimit ?? 0 };
+    return { ...base, server: true, recent: !!j.recent, verify: !!j.verify, discover: j.discover ? 'server' : null, discoverModel: j.discoverModel ?? undefined, verifyUsed: j.verifyUsed ?? 0, verifyLimit: j.verifyLimit ?? 0 };
   } catch {
     return base; // static hosting / sandbox
   }
@@ -71,9 +57,9 @@ const stopsOn = (it: Itinerary, t: Ticket) => Math.max(0, it.out.filter((l) => l
 const tKey = (it: Itinerary, t: Ticket, cabin: string, pax: number) => [t.fromCode, t.toCode, t.departDate, t.oneWay ? '' : t.returnDate, cabin, pax, t.carrier ?? '', stopsOn(it, t)].join('|');
 const tBody = (it: Itinerary, t: Ticket, cabin: string, pax: number) => ({ from: t.fromCode, to: t.toCode, depart: t.departDate, ret: t.oneWay ? undefined : t.returnDate, cabin, pax, carrier: t.carrier, stops: stopsOn(it, t) });
 
-async function post<T>(url: string, body: object): Promise<T | null> {
+async function post<T>(url: string, body: object, timeoutMs = 20000): Promise<T | null> {
   try {
-    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
     return r.ok ? ((await r.json()) as T) : null;
   } catch { return null; }
 }
@@ -114,7 +100,7 @@ export async function verifyItinerary(it: Itinerary, cabin: string, pax: number)
   return { it: reprice(it, quotes, cabin, pax), failed };
 }
 
-// ---------- Claude discovery ----------
+// ---------- AI discovery ----------
 interface RawPlace { name?: string; country_code?: string; lat?: number; lon?: number; airports?: string[]; why?: string }
 interface RawDiscovery { is_travel_request?: boolean; label?: string; places?: RawPlace[] }
 export interface Discovery { isTravel: boolean; destination?: Destination }
@@ -131,7 +117,7 @@ Return ONLY a JSON object, no prose:
 Rules: 6 to 8 places that genuinely match the request, varied in price and distance, not near the home airport unless asked.
 Respect any region, country or season in the request. If the text is not a travel request or names no place, interest or theme, set is_travel_request false and places [].`;
 
-/** Ground Claude's places to airports this app can price. Unknown codes snap to the nearest known airport. */
+/** Ground the model's places to airports this app can price. Unknown codes snap to the nearest known airport. */
 export function groundDiscovery(raw: RawDiscovery): Discovery {
   if (!raw || raw.is_travel_request === false) return { isTravel: false };
   const opts: ThemeOption[] = [];
@@ -156,12 +142,7 @@ export async function discover(text: string, home: string, mode: LiveStatus['dis
   if (!mode) return null;
   const key = 'd:' + home + ':' + text.trim().toLowerCase();
   const raw = await cachedCall<RawDiscovery | null>(key, async () => {
-    if (mode === 'preview') {
-      const sample = await getSample(1000);
-      if (!sample) return null;
-      try { return (await sample.json(DISCOVERY_PROMPT(text, home), { modelTier: 'default' })) as RawDiscovery; } catch { return null; }
-    }
-    return post<RawDiscovery>('/api/discover', { text, home });
+    return post<RawDiscovery>('/api/discover', { text, home }, 130000);
   }, 7 * 24 * 3600e3);
   return raw ? groundDiscovery(raw) : null;
 }

@@ -338,7 +338,7 @@ function parseModifiers(t: string, intent: Intent) {
 
 const TRAVEL_HINT = /\b(fly|flight|flights|trip|travel|vacation|holiday|getaway|go to|visit|weekend|week|days|nights|cheap|tickets?)\b/;
 
-/** Dates, duration, party, cabin, luggage, exclusions only (used when Claude supplies the destination). */
+/** Dates, duration, party, cabin, luggage, exclusions only (used when the AI supplies the destination). */
 export function parseModifiersOnly(input: string): Intent {
   const intent: Intent = { excludeAdd: [], excludeRemove: [], notes: [], hasModifiers: false };
   const lower = ` ${input.trim().toLowerCase()} `;

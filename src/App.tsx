@@ -130,7 +130,7 @@ export default function App() {
     setError(null);
     const canonical = raw;
     let p = parsePrompt(canonical);
-    // Open-ended asks (themes, or nothing the keyword gazetteer knows): let Claude propose matching places.
+    // Open-ended asks (themes, or nothing the keyword gazetteer knows): let the local AI propose matching places.
     // A modifiers-only message with an active trip is a refinement ("+3 days"), never a new discovery.
     const isRefinement = p.ok && !p.intent.destination && !!req;
     const openEnded = !isRefinement && (p.ok ? (!p.intent.destination || p.intent.destination.kind === 'theme') : /\p{L}{3,}/u.test(raw));
@@ -142,7 +142,7 @@ export default function App() {
       if (d?.destination) {
         const intent = p.ok ? p.intent : parseModifiersOnly(raw);
         intent.destination = d.destination;
-        intent.notes = [...intent.notes, `Claude suggested these places for "${raw}". Prices and routes still come from the fare engine.`];
+        intent.notes = [...intent.notes, `The local AI suggested these places for "${raw}". Prices and routes still come from the fare engine.`];
         p = { ok: true, intent };
       }
     }
@@ -333,7 +333,7 @@ export default function App() {
       <nav className="viewtabs">
         <button className={view === 'results' ? 'on' : ''} onClick={() => setView('results')}>Trip results</button>
         <button className={view === 'explore' ? 'on' : ''} onClick={() => setView('explore')}>Explore deals from {AIRPORT[home].city}</button>
-        {live?.discover && <span className="mode live" title="Open-ended searches are matched to places by Claude, then priced by the fare engine">Claude search on</span>}
+        {live?.discover && <span className="mode live" title={`Open-ended searches are matched to places by ${live.discoverModel ?? 'a local AI model'} on this machine, then priced by the fare engine`}>Local AI search on</span>}
         <span className={`mode ${live?.recent || live?.verify ? 'live' : ''}`} title={live?.recent ? 'Recent real fares via Travelpayouts; Verify uses SerpApi (Google Flights)' : 'No live API keys configured: offline fare model'}>
           {live?.recent || live?.verify ? `Live data on${live.verify ? ` · ${live.verifyUsed}/${live.verifyLimit} verifies this month` : ''}` : 'Offline estimated mode'}
         </span>
