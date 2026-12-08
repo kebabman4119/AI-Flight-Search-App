@@ -15,6 +15,6 @@ it('grounds Claude places to known airports and drops unknown ones', () => {
     { name: 'Vienna', country_code: 'AT', lat: 48.21, lon: 16.37, airports: ['VIE'], why: 'grand markets' },
     { name: 'Nowhere Atoll', country_code: 'XX', lat: -40, lon: -130, airports: ['ZZZ'], why: 'x' },
   ] });
-  expect(d.destination?.themeOptions?.map((o) => o.gateways[0])).toEqual(['BSL', 'VIE']);
+  expect(d.destination?.themeOptions?.map((o) => o.gateways[0])).toEqual(['SXB', 'VIE']);
   expect(groundDiscovery({ is_travel_request: false, places: [] }).isTravel).toBe(false);
 });
