@@ -48,8 +48,11 @@ export function estimateFare(q: FareQuery): number {
   const a = AIRPORT[q.from], b = AIRPORT[q.to];
   const d = km(a, b);
   const carrier = q.carrier ? CARRIER[q.carrier] : undefined;
-  let rt = 55 + 38 * Math.sqrt(d / 100);
-  if (isLongHaul(a, b)) rt *= 1.7;
+  // Calibrated 2026-12 against a live Google Flights check (BOS-DEN, JetBlue nonstop, $357 round trip)
+  // and typical published averages: ~$300 round trip at ~1,500 km, ~$330-360 at ~2,500 km, ~$380+ transcontinental, ~$900 US-Asia.
+  let rt = 90 + 58 * Math.sqrt(d / 100);
+  if (isLongHaul(a, b)) rt *= d > 8000 ? 1.85 : 1.55;
+  else if (isIntraEurope(a, b)) rt *= 0.8;
   rt *= (airportFactor(a, q.carrier) + airportFactor(b, q.carrier)) / 2;
   const dt = new Date(q.date + 'T12:00:00');
   rt *= seasonFactor(b, a, dt.getMonth());
